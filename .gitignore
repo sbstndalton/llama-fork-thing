@@ -1,0 +1,10 @@
+build/
+build-*/
+out/
+*.gguf
+*.bin
+*.log
+__pycache__/
+*.pyc
+.DS_Store
+.cache/

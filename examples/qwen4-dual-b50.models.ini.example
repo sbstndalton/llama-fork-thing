@@ -1,0 +1,64 @@
+# Example llama-server --models-preset config for Qwen4-35B-A3B on 2x Intel Arc Pro B50 (16 GB each)
+# Adjust model paths to match your machine. Validate parity flags with:
+#   python3 tools/check-qwen4-settings.py examples/qwen4-dual-b50.models.ini.example
+
+[Qwen4-35B-A3B-Q4_K_M]
+model = /path/to/models/Qwen4-35B-A3B-Q4_K_M-00001-of-00002.gguf
+model-draft = /path/to/models/Qwen4-35B-A3B-DFlash2-tap1-Q8_0.gguf
+jinja = true
+reasoning = on
+reasoning-format = deepseek
+parallel = 2
+kv-unified = true
+kv-unified-preempt = false
+prompt-hints = off
+kv-pool-protect-slot = 0
+sleep-keep-cache = true
+cache-ram = 16384
+cache-ram-trim-ckpts = 3
+ctx-size = 262144
+fit = off
+n-gpu-layers = 999
+override-tensor = (per_layer_token_embd|blk\.1\.ple_conv1d)\.weight=CPU
+split-mode = layer
+tensor-split = 46,54
+flash-attn = on
+cache-type-k = q8_0
+cache-type-v = q8_0
+cache-type-k-draft = f16
+cache-type-v-draft = f16
+spec-type = draft-dflash2
+spec-draft-n-max = 7
+spec-draft-p-min = 0.6
+spec-draft-device = SYCL1
+spec-draft-sampling = probabilistic
+batch-size = 2048
+ubatch-size = 512
+threads = 8
+threads-batch = 16
+temp = 1.0
+top-p = 0.95
+top-k = 20
+min-p = 0
+repeat-penalty = 1.05
+env.OMP_WAIT_POLICY = active
+env.GGML_SYCL_DENSE_ESIMD_MAX_COLS = 0
+env.GGML_SYCL_FA_DPAS_F16 = 1
+env.GGML_SYCL_FA_SHRINK_SCRATCH = 1
+env.GGML_SYCL_SPARSE_FA = 1
+env.GGML_SYCL_SPARSE_FA_FAST = 1
+env.GGML_SYCL_SPARSE_FA_PREFILL = 1
+env.GGML_SYCL_SPARSE_FA_MAX_ROWS = 16
+env.GGML_SYCL_INDEXER_DPAS = 1
+env.GGML_SYCL_HC_FUSED = 1
+env.GGML_SYCL_PLE_FUSED = 3
+env.GGML_SYCL_READ_MMID = 1
+env.GGML_SYCL_READ_HC_POST = 1
+env.GGML_SYCL_READ_MOE_SUM = 1
+env.GGML_SYCL_MMID_MMVQ_MAX_TOKENS = 16
+env.GGML_SYCL_FASTPATH_AUTO = 1
+env.GGML_SYCL_OP_DISABLE = q8_0_wide_ncols
+env.GGML_SCHED_ASYNC_INPUT_H2D = 1
+env.UNSLOTH_DRAFT_UBATCH_AUTO = 1
+env.UNSLOTH_DRAFT_THREADS_AUTO = 1
+env.AE_DFLASH_DRAFT_VOCAB = 98304
