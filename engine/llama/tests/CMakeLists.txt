@@ -487,7 +487,7 @@ endif()
 
 # verify-batch: MTP verify batches through the SSD CPU sink, model-free (synthetic Q3_K pack in TMPDIR;
 # needs a finite cgroup v2 memory envelope and O_DIRECT on TMPDIR, else exit 77 = skipped). Built on request only.
-if (NOT WIN32)
+if (NOT WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ssd/test-ae-verify-batch.cpp")
     find_package(Threads REQUIRED)
     add_executable(test-ae-verify-batch EXCLUDE_FROM_ALL ssd/test-ae-verify-batch.cpp)
     target_compile_features(test-ae-verify-batch PRIVATE cxx_std_17)
