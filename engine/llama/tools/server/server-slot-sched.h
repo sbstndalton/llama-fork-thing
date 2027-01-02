@@ -102,6 +102,9 @@ struct server_prompt_cache_state {
     // a task has used only the start of it, see server_prompt_cache::load()
     bool leftover = false;
 
+    // true after a cache hit (or inherited on extension), separating promoted entries from probationary first-touch entries
+    bool promoted = false;
+
     size_t size() const {
         size_t res = data.size();
 
@@ -125,6 +128,9 @@ struct server_prompt_cache_disk_entry {
 
     // empty for unreadable files and other compat ids, these still count towards the size limit
     server_tokens tokens;
+
+    // in-memory hit bit so reused entries resist scan eviction without changing the on-disk format
+    bool promoted = false;
 };
 
 struct server_prompt_cache_disk {
