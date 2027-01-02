@@ -487,7 +487,7 @@ endif()
 
 # verify-batch: MTP verify batches through the SSD CPU sink, model-free (synthetic Q3_K pack in TMPDIR;
 # needs a finite cgroup v2 memory envelope and O_DIRECT on TMPDIR, else exit 77 = skipped). Built on request only.
-if (NOT WIN32)
+if (NOT WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ssd/test-ae-verify-batch.cpp")
     find_package(Threads REQUIRED)
     add_executable(test-ae-verify-batch EXCLUDE_FROM_ALL ssd/test-ae-verify-batch.cpp)
     target_compile_features(test-ae-verify-batch PRIVATE cxx_std_17)
@@ -543,6 +543,11 @@ add_executable(test-sparse-fa-prefill EXCLUDE_FROM_ALL test-sparse-fa-prefill.cp
 target_compile_features(test-sparse-fa-prefill PRIVATE cxx_std_17)
 target_include_directories(test-sparse-fa-prefill PRIVATE ../ggml/src/ggml-sycl)
 target_link_libraries(test-sparse-fa-prefill PRIVATE ggml)
+
+add_executable(test-topk-gvr EXCLUDE_FROM_ALL test-topk-gvr.cpp)
+target_compile_features(test-topk-gvr PRIVATE cxx_std_17)
+target_include_directories(test-topk-gvr PRIVATE ../ggml/src/ggml-sycl)
+target_link_libraries(test-topk-gvr PRIVATE ggml)
 
 add_executable(test-mmap-hugepage EXCLUDE_FROM_ALL test-mmap-hugepage.cpp)
 target_compile_features(test-mmap-hugepage PRIVATE cxx_std_17)
