@@ -544,6 +544,11 @@ target_compile_features(test-sparse-fa-prefill PRIVATE cxx_std_17)
 target_include_directories(test-sparse-fa-prefill PRIVATE ../ggml/src/ggml-sycl)
 target_link_libraries(test-sparse-fa-prefill PRIVATE ggml)
 
+add_executable(test-topk-gvr EXCLUDE_FROM_ALL test-topk-gvr.cpp)
+target_compile_features(test-topk-gvr PRIVATE cxx_std_17)
+target_include_directories(test-topk-gvr PRIVATE ../ggml/src/ggml-sycl)
+target_link_libraries(test-topk-gvr PRIVATE ggml)
+
 add_executable(test-mmap-hugepage EXCLUDE_FROM_ALL test-mmap-hugepage.cpp)
 target_compile_features(test-mmap-hugepage PRIVATE cxx_std_17)
 target_include_directories(test-mmap-hugepage PRIVATE ../src)

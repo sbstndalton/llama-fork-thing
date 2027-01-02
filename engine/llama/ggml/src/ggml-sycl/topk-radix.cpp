@@ -1,8 +1,10 @@
 #include "topk-radix.hpp"
+#include "topk-gvr.hpp"
 
 #include "common.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 
 // Large-k top-k by radix select on an order-preserving unsigned key.
 //
@@ -33,16 +35,10 @@ static constexpr int SYCL_TOP_K_RADIX_HIST_SIZE   = SYCL_TOP_K_RADIX_BUCKETS * S
 // emit counters.
 static constexpr int SYCL_TOP_K_RADIX_SLM_WORDS   = SYCL_TOP_K_RADIX_HIST_SIZE + 5;
 
-// Larger float <=> larger key. The reference comparator is a plain float '>', under which
-// -0.0 and +0.0 tie, so -0.0 is folded onto +0.0 first. NaN has no defined order in the
-// reference (its comparator is not a strict weak order on NaN); here a positive NaN keys
-// above +inf and a negative NaN below -inf, which at least makes the result deterministic.
+// Larger float <=> larger key. Delegates to the shared portable bit-cast helper in topk-gvr.hpp
+// so CPU parity tests and SYCL radix/GVR kernels agree bit-for-bit.
 static inline uint32_t top_k_radix_key(float f) {
-    uint32_t u = sycl::bit_cast<uint32_t>(f);
-    if (u == 0x80000000u) {
-        u = 0u;
-    }
-    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+    return topk_gvr_key(f);
 }
 
 static void top_k_radix_select_f32(
@@ -513,6 +509,313 @@ static void top_k_radix_split_f32_sycl(
     });
 }
 
+// Opt-in single-pass Self-Sampling GVR exact top-k kernel (GGML_SYCL_TOP_K_GVR, default OFF).
+// One work-group owns a row: stratified sample + bitonic sort in SLM, single streaming pass
+// counting admitted elements and staging candidates, exact crossing-bin 4-pass MSB radix, or
+// in-kernel exact 4-pass radix fallback on invariant miss. Zero D2H sync (SYCL-Graph safe).
+static constexpr int SYCL_TOP_K_GVR_SLM_WORDS = SYCL_TOP_K_RADIX_HIST_SIZE + 18;
+
+static void top_k_gvr_select_f32(
+    const float *   src,
+    int32_t *       dst_idx,
+    uint32_t *      cand_keys,
+    int32_t *       cand_idxs,
+    const int       ncols,
+    const int       k,
+    const int       cand_cap,
+    uint32_t *      slm,
+    const sycl::nd_item<1> & item_ct1
+) {
+    using local_atomic = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
+                                          sycl::memory_scope::work_group,
+                                          sycl::access::address_space::local_space>;
+
+    const int tid        = item_ct1.get_local_id(0);
+    const int block_size = item_ct1.get_local_range(0);
+    const int copy       = tid & (SYCL_TOP_K_RADIX_HIST_COPIES - 1);
+
+    uint32_t * hist          = slm;
+    uint32_t * ctrl          = slm + SYCL_TOP_K_RADIX_HIST_SIZE;
+    uint32_t * s_admit_cnt   = ctrl + 0;
+    uint32_t * s_cand_cnt    = ctrl + 1;
+    uint32_t * s_fallback    = ctrl + 2;
+    uint32_t * s_pivot_bin   = ctrl + 3;
+    uint32_t * s_need_in_bin = ctrl + 4;
+    uint32_t * s_bin_cnt     = ctrl + 5;
+    uint32_t * s_digit       = ctrl + 6;
+    uint32_t * s_bucket      = ctrl + 7;
+    uint32_t * s_need        = ctrl + 8;
+    uint32_t * s_cnt_gt      = ctrl + 9;
+    uint32_t * s_cnt_eq      = ctrl + 10;
+    uint32_t * s_lo_outer    = ctrl + 11;
+    uint32_t * s_lo_inner    = ctrl + 12;
+    uint32_t * s_hi_inner    = ctrl + 13;
+    uint32_t * s_hi_outer    = ctrl + 14;
+    uint32_t * s_has_admit   = ctrl + 15;
+    uint32_t * s_inv_lo      = ctrl + 16;
+    uint32_t * s_inv_hi      = ctrl + 17;
+
+    // 1. Gather stratified sample into hist[0..TOPK_GVR_SAMPLE_SIZE-1] and bitonic-sort descending.
+    uint32_t * sample = hist;
+    for (int i = tid; i < TOPK_GVR_SAMPLE_SIZE; i += block_size) {
+        const int64_t idx = topk_gvr_sample_index(ncols, i, TOPK_GVR_SAMPLE_SIZE);
+        sample[i] = top_k_radix_key(src[idx]);
+    }
+    sycl::group_barrier(item_ct1.get_group());
+
+    for (int size = 2; size <= TOPK_GVR_SAMPLE_SIZE; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            for (int i = tid; i < (TOPK_GVR_SAMPLE_SIZE >> 1); i += block_size) {
+                const int lo = ((i & ~(stride - 1)) << 1) | (i & (stride - 1));
+                const int hi = lo | stride;
+                const bool want_desc = ((lo & size) == 0);
+                const uint32_t a = sample[lo];
+                const uint32_t b = sample[hi];
+                if (want_desc ? (a < b) : (a > b)) {
+                    sample[lo] = b;
+                    sample[hi] = a;
+                }
+            }
+            sycl::group_barrier(item_ct1.get_group());
+        }
+    }
+
+    if (tid == 0) {
+        const topk_gvr_window w = topk_gvr_compute_window(sample, TOPK_GVR_SAMPLE_SIZE, ncols, k);
+        *s_lo_outer  = w.lo_outer;
+        *s_lo_inner  = w.lo_inner;
+        *s_hi_inner  = w.hi_inner;
+        *s_hi_outer  = w.hi_outer;
+        *s_has_admit = w.has_admit ? 1u : 0u;
+        *s_inv_lo    = static_cast<uint32_t>(w.inner_inv_scale & 0xFFFFFFFFu);
+        *s_inv_hi    = static_cast<uint32_t>(w.inner_inv_scale >> 32);
+        *s_admit_cnt = 0u;
+        *s_cand_cnt  = 0u;
+        *s_fallback  = 0u;
+    }
+    // Wait until lane 0 finishes reading sample[] before clearing hist[].
+    sycl::group_barrier(item_ct1.get_group());
+
+    const topk_gvr_window win{
+        *s_lo_outer,
+        *s_lo_inner,
+        *s_hi_inner,
+        *s_hi_outer,
+        static_cast<uint64_t>(*s_inv_lo) | (static_cast<uint64_t>(*s_inv_hi) << 32),
+        *s_has_admit != 0u
+    };
+
+    // 2. Single streaming pass over src[0..ncols).
+    for (int i = tid; i < SYCL_TOP_K_RADIX_HIST_SIZE; i += block_size) {
+        hist[i] = 0u;
+    }
+    sycl::group_barrier(item_ct1.get_group());
+
+    for (int col = tid; col < ncols; col += block_size) {
+        const uint32_t key = top_k_radix_key(src[col]);
+        const int cls = topk_gvr_classify(key, win);
+        if (cls == -1) {
+            const uint32_t pos = local_atomic(*s_admit_cnt).fetch_add(1u);
+            if (pos < static_cast<uint32_t>(k)) {
+                dst_idx[pos] = col;
+            }
+        } else if (cls >= 0) {
+            local_atomic(hist[cls * SYCL_TOP_K_RADIX_HIST_COPIES + copy]).fetch_add(1u);
+            const uint32_t pos = local_atomic(*s_cand_cnt).fetch_add(1u);
+            if (pos < static_cast<uint32_t>(cand_cap)) {
+                cand_keys[pos] = key;
+                cand_idxs[pos] = col;
+            }
+        }
+    }
+    sycl::group_barrier(item_ct1.get_group());
+
+    const uint32_t cnt_admit = *s_admit_cnt;
+    const uint32_t cnt_cand  = *s_cand_cnt;
+    const uint32_t ku        = static_cast<uint32_t>(k);
+
+    if (tid == 0) {
+        const bool bad = (cnt_admit > ku) ||
+                         (cnt_cand > static_cast<uint32_t>(cand_cap)) ||
+                         (cnt_admit < ku && cnt_cand < ku - cnt_admit);
+        *s_fallback = bad ? 1u : 0u;
+    }
+    sycl::group_barrier(item_ct1.get_group());
+
+    // 3a. Exact fallback: full in-kernel 4-pass radix overwrites dst_idx[0..k-1].
+    if (*s_fallback != 0u) {
+        top_k_radix_select_f32(src, dst_idx, ncols, k, slm, item_ct1);
+        return;
+    }
+
+    if (cnt_admit == ku) {
+        return;
+    }
+
+    // 3b. Find the crossing bin in descending order via group inclusive scan.
+    const uint32_t need_total = ku - cnt_admit;
+    uint32_t bin_cnt = 0u;
+    if (tid < SYCL_TOP_K_RADIX_BUCKETS) {
+        const uint32_t * h = hist + (SYCL_TOP_K_RADIX_BUCKETS - 1 - tid) * SYCL_TOP_K_RADIX_HIST_COPIES;
+        for (int c = 0; c < SYCL_TOP_K_RADIX_HIST_COPIES; c++) {
+            bin_cnt += h[c];
+        }
+    }
+    const uint32_t incl = sycl::inclusive_scan_over_group(item_ct1.get_group(), bin_cnt, sycl::plus<uint32_t>());
+    if (tid < SYCL_TOP_K_RADIX_BUCKETS && incl >= need_total && incl - bin_cnt < need_total) {
+        *s_pivot_bin   = static_cast<uint32_t>(SYCL_TOP_K_RADIX_BUCKETS - 1 - tid);
+        *s_need_in_bin = need_total - (incl - bin_cnt);
+        *s_bin_cnt     = bin_cnt;
+    }
+    if (tid == 0) {
+        *s_cnt_gt = 0u;
+        *s_cnt_eq = 0u;
+    }
+    sycl::group_barrier(item_ct1.get_group());
+
+    const int      pivot_bin   = static_cast<int>(*s_pivot_bin);
+    const uint32_t need_in_bin = *s_need_in_bin;
+    const uint32_t pivot_total = *s_bin_cnt;
+    const uint32_t base_bin    = cnt_admit + (need_total - need_in_bin);
+
+    // 4. Emit every staged candidate strictly above pivot_bin (and all of pivot_bin if exact fit).
+    for (uint32_t i = static_cast<uint32_t>(tid); i < cnt_cand; i += static_cast<uint32_t>(block_size)) {
+        const int b = topk_gvr_bin_of_key(cand_keys[i], win);
+        if (b > pivot_bin) {
+            const uint32_t pos = local_atomic(*s_cnt_gt).fetch_add(1u);
+            dst_idx[cnt_admit + pos] = cand_idxs[i];
+        } else if (pivot_total == need_in_bin && b == pivot_bin) {
+            const uint32_t pos = local_atomic(*s_cnt_eq).fetch_add(1u);
+            dst_idx[base_bin + pos] = cand_idxs[i];
+        }
+    }
+    if (pivot_total == need_in_bin) {
+        return;
+    }
+
+    // 5. Refine ONLY the candidates inside pivot_bin with exact 4-pass MSB radix.
+    uint32_t prefix = 0u;
+    uint32_t mask   = 0u;
+    uint32_t need   = need_in_bin;
+
+    for (int shift = 32 - SYCL_TOP_K_RADIX_BITS; shift >= 0; shift -= SYCL_TOP_K_RADIX_BITS) {
+        for (int i = tid; i < SYCL_TOP_K_RADIX_HIST_SIZE; i += block_size) {
+            hist[i] = 0u;
+        }
+        sycl::group_barrier(item_ct1.get_group());
+
+        for (uint32_t i = static_cast<uint32_t>(tid); i < cnt_cand; i += static_cast<uint32_t>(block_size)) {
+            const uint32_t key = cand_keys[i];
+            if (topk_gvr_bin_of_key(key, win) == pivot_bin && (key & mask) == prefix) {
+                const uint32_t bucket = (key >> shift) & (SYCL_TOP_K_RADIX_BUCKETS - 1);
+                local_atomic(hist[bucket * SYCL_TOP_K_RADIX_HIST_COPIES + copy]).fetch_add(1u);
+            }
+        }
+        sycl::group_barrier(item_ct1.get_group());
+
+        uint32_t cnt = 0u;
+        if (tid < SYCL_TOP_K_RADIX_BUCKETS) {
+            const uint32_t * h = hist + (SYCL_TOP_K_RADIX_BUCKETS - 1 - tid) * SYCL_TOP_K_RADIX_HIST_COPIES;
+            for (int c = 0; c < SYCL_TOP_K_RADIX_HIST_COPIES; c++) {
+                cnt += h[c];
+            }
+        }
+        const uint32_t sincl = sycl::inclusive_scan_over_group(item_ct1.get_group(), cnt, sycl::plus<uint32_t>());
+        if (tid < SYCL_TOP_K_RADIX_BUCKETS && sincl >= need && sincl - cnt < need) {
+            *s_digit  = static_cast<uint32_t>(SYCL_TOP_K_RADIX_BUCKETS - 1 - tid);
+            *s_bucket = cnt;
+            *s_need   = need - (sincl - cnt);
+        }
+        sycl::group_barrier(item_ct1.get_group());
+
+        const uint32_t digit      = *s_digit;
+        const uint32_t bucket_cnt = *s_bucket;
+        need   = *s_need;
+        prefix |= digit << shift;
+        mask   |= static_cast<uint32_t>(SYCL_TOP_K_RADIX_BUCKETS - 1) << shift;
+        if (bucket_cnt == need) {
+            break;
+        }
+        sycl::group_barrier(item_ct1.get_group());
+    }
+
+    if (tid == 0) {
+        *s_cnt_gt = 0u;
+        *s_cnt_eq = 0u;
+    }
+    sycl::group_barrier(item_ct1.get_group());
+
+    const uint32_t base_eq = base_bin + (need_in_bin - need);
+    for (uint32_t i = static_cast<uint32_t>(tid); i < cnt_cand; i += static_cast<uint32_t>(block_size)) {
+        const uint32_t key = cand_keys[i];
+        if (topk_gvr_bin_of_key(key, win) == pivot_bin) {
+            const uint32_t kp = key & mask;
+            if (kp > prefix) {
+                const uint32_t pos = local_atomic(*s_cnt_gt).fetch_add(1u);
+                dst_idx[base_bin + pos] = cand_idxs[i];
+            } else if (kp == prefix) {
+                const uint32_t pos = local_atomic(*s_cnt_eq).fetch_add(1u);
+                if (pos < need) {
+                    dst_idx[base_eq + pos] = cand_idxs[i];
+                }
+            }
+        }
+    }
+}
+
+static void top_k_gvr_f32_sycl(
+    ggml_backend_sycl_context & ctx,
+    const float * src,
+    int32_t * dst_indices,
+    const int64_t ncols,
+    const int64_t nrows,
+    const int k,
+    dpct::queue_ptr main_stream
+) {
+    GGML_ASSERT(ncols <= INT32_MAX);
+    GGML_ASSERT(ncols >= TOPK_GVR_SAMPLE_SIZE);
+
+    const int block_size = ggml_sycl_info().max_work_group_sizes[ctx.device];
+    GGML_ASSERT(block_size >= SYCL_TOP_K_RADIX_BUCKETS);
+
+    const int64_t cand_cap = topk_gvr_cand_cap(ncols, k);
+    const size_t  cand_n   = static_cast<size_t>(nrows) * static_cast<size_t>(cand_cap);
+
+    ggml_sycl_pool_alloc<uint32_t> keys_alloc(ctx.pool(), cand_n);
+    ggml_sycl_pool_alloc<int32_t>  idxs_alloc(ctx.pool(), cand_n);
+    uint32_t * cand_keys = keys_alloc.get();
+    int32_t  * cand_idxs = idxs_alloc.get();
+
+    const sycl::range<1> block_dims(block_size);
+    const sycl::range<1> grid_dims(nrows);
+
+    main_stream->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<uint32_t, 1> slm(sycl::range<1>(SYCL_TOP_K_GVR_SLM_WORDS), cgh);
+
+        cgh.parallel_for(
+            sycl::nd_range<1>(grid_dims * block_dims, block_dims),
+            [=](sycl::nd_item<1> item_ct1) {
+                const int64_t row = item_ct1.get_group(0);
+
+                top_k_gvr_select_f32(
+                    src + row * ncols,
+                    dst_indices + row * k,
+                    cand_keys + row * cand_cap,
+                    cand_idxs + row * cand_cap,
+                    static_cast<int>(ncols),
+                    k,
+                    static_cast<int>(cand_cap),
+                    slm.get_multi_ptr<sycl::access::decorated::no>().get(),
+                    item_ct1);
+            });
+    });
+}
+
+bool ggml_sycl_top_k_gvr_enabled() {
+    static const bool enabled = topk_gvr_parse_bool_flag(std::getenv("GGML_SYCL_TOP_K_GVR"));
+    return enabled;
+}
+
 void ggml_sycl_top_k_radix(
     ggml_backend_sycl_context & ctx,
     const float *   src,
@@ -522,6 +825,11 @@ void ggml_sycl_top_k_radix(
     const int       k,
     dpct::queue_ptr main_stream
 ) {
+    if (ggml_sycl_top_k_gvr_enabled() && topk_gvr_should_dispatch(ncols, nrows, k)) {
+        top_k_gvr_f32_sycl(ctx, src, dst_indices, ncols, nrows, k, main_stream);
+        return;
+    }
+
     const int nparts = top_k_radix_split_groups(ctx.device, ncols, nrows);
     if (nparts > 1) {
         top_k_radix_split_f32_sycl(ctx, src, dst_indices, ncols, nrows, k, nparts, main_stream);

@@ -12,8 +12,12 @@
 // exceeds the benefit for very small problems
 constexpr int SYCL_TOP_K_SCAN_MERGE_MAX_K = 8;
 
+// Returns true only when opt-in GGML_SYCL_TOP_K_GVR is explicitly enabled (default OFF).
+bool ggml_sycl_top_k_gvr_enabled();
+
 // Top-k of every row of src, k indices per row into dst_indices, in no particular order.
-// Picks between the one-group-per-row and the split-row kernel from the shape and the device.
+// Picks between the one-group-per-row and the split-row kernel from the shape and the device,
+// or the opt-in single-pass Self-Sampling GVR exact kernel when GGML_SYCL_TOP_K_GVR is enabled.
 void ggml_sycl_top_k_radix(
     ggml_backend_sycl_context & ctx,
     const float *   src,
