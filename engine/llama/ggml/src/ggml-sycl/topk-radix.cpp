@@ -1,7 +1,6 @@
+#include "common.hpp"
 #include "topk-radix.hpp"
 #include "topk-gvr.hpp"
-
-#include "common.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -636,8 +635,7 @@ static void top_k_gvr_select_f32(
 
     if (tid == 0) {
         const bool bad = (cnt_admit > ku) ||
-                         (cnt_cand > static_cast<uint32_t>(cand_cap)) ||
-                         (cnt_admit < ku && cnt_cand < ku - cnt_admit);
+                         (cnt_admit < ku && (cnt_cand > static_cast<uint32_t>(cand_cap) || cnt_cand < ku - cnt_admit));
         *s_fallback = bad ? 1u : 0u;
     }
     sycl::group_barrier(item_ct1.get_group());

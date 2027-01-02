@@ -5,11 +5,9 @@
 #include "topk-gvr.hpp"
 
 #include <algorithm>
-#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <functional>
 #include <limits>
 #include <random>
@@ -88,20 +86,36 @@ static void verify_exact_topk(
     CHECK(got_gt == ref_gt, label);
     CHECK(got_eq == ref_eq, label);
 
-    // Reference 2: exact 4-pass radix key match (same pivot threshold & counts).
+    // Reference 2: exact 4-pass radix key match (with full bounds/uniqueness/threshold checks).
     std::vector<int32_t> radix_out(static_cast<size_t>(k), -1);
     topk_gvr_radix_select_keys_cpu(all_keys.data(), nullptr, ncols, k, radix_out.data());
+    std::vector<uint8_t> r_seen(static_cast<size_t>(ncols), 0u);
     int64_t r_gt = 0;
     int64_t r_eq = 0;
+    bool r_bounds_ok = true;
+    bool r_unique_ok = true;
+    bool r_no_below  = true;
     for (int i = 0; i < k; ++i) {
-        const uint32_t kv = all_keys[static_cast<size_t>(radix_out[static_cast<size_t>(i)])];
+        const int32_t idx = radix_out[static_cast<size_t>(i)];
+        if (idx < 0 || idx >= ncols) {
+            r_bounds_ok = false;
+            continue;
+        }
+        if (r_seen[static_cast<size_t>(idx)]) {
+            r_unique_ok = false;
+            continue;
+        }
+        r_seen[static_cast<size_t>(idx)] = 1u;
+        const uint32_t kv = all_keys[static_cast<size_t>(idx)];
         if (kv > pivot) {
             ++r_gt;
         } else if (kv == pivot) {
             ++r_eq;
+        } else {
+            r_no_below = false;
         }
     }
-    CHECK(r_gt == got_gt && r_eq == got_eq, label);
+    CHECK(r_bounds_ok && r_unique_ok && r_no_below && r_gt == got_gt && r_eq == got_eq, label);
 }
 
 static void test_flag_parser_default_off() {
@@ -276,12 +290,11 @@ static void test_edge_cases() {
         verify_exact_topk(row.data(), out.data(), n, k, pct == 50 ? "edge mask 50%" : "edge mask 95%");
     }
 
-    // 5. Deterministic overflow fallback proof (unsampled spike + tiny cand_cap).
+    // 5a. Deterministic cnt_admit > k fallback proof (all-zero sample sets hi_outer == 0.0f).
     {
         const int64_t n = 65536;
         const int k = 2048;
         std::vector<float> row(static_cast<size_t>(n), 0.0f);
-        // Place 3000 large values exclusively between stride-64 sample positions (index % 64 != 0).
         int placed = 0;
         for (int64_t i = 1; i < n && placed < 3000; ++i) {
             if ((i % 64) != 0) {
@@ -291,8 +304,75 @@ static void test_edge_cases() {
         }
         std::vector<int32_t> out(static_cast<size_t>(k));
         const topk_gvr_stats st = topk_gvr_select_row_cpu(row.data(), out.data(), n, k, /*cand_cap_override=*/128);
-        CHECK(st.used_fallback, "forced overflow must trigger exact fallback");
-        verify_exact_topk(row.data(), out.data(), n, k, "edge deterministic overflow fallback");
+        CHECK(st.used_fallback && st.admit_count > k, "cnt_admit > k must trigger exact fallback");
+        verify_exact_topk(row.data(), out.data(), n, k, "edge admit overflow fallback");
+    }
+
+    // 5b. Deterministic cnt_cand > cand_cap overflow fallback proof (Gaussian row, tiny cand_cap).
+    {
+        const int64_t n = 65536;
+        const int k = 2048;
+        std::vector<float> row(static_cast<size_t>(n));
+        std::mt19937 rng(777u);
+        std::normal_distribution<float> dist(0.0f, 1.0f);
+        for (int64_t i = 0; i < n; ++i) {
+            row[static_cast<size_t>(i)] = dist(rng);
+        }
+        std::vector<int32_t> out(static_cast<size_t>(k));
+        const topk_gvr_stats st = topk_gvr_select_row_cpu(row.data(), out.data(), n, k, /*cand_cap_override=*/128);
+        CHECK(st.used_fallback && st.admit_count <= k && st.cand_count > 128,
+              "cnt_cand > cand_cap must trigger exact fallback");
+        verify_exact_topk(row.data(), out.data(), n, k, "edge cand buffer overflow fallback");
+    }
+
+    // 5c. Deterministic cnt_admit + cnt_cand < k underflow fallback proof.
+    {
+        const int64_t n = 65536;
+        const int k = 2048;
+        std::vector<float> row(static_cast<size_t>(n), -10.0f);
+        // Place 1000 values strictly at stride-64 sample positions so sample[0..999] = 100.0f,
+        // forcing lo_outer = 100.0f and leaving only 1000 < k elements >= lo_outer.
+        for (int64_t i = 0; i < 1000; ++i) {
+            row[static_cast<size_t>(i * 64)] = 100.0f;
+        }
+        std::vector<int32_t> out(static_cast<size_t>(k));
+        const topk_gvr_stats st = topk_gvr_select_row_cpu(row.data(), out.data(), n, k);
+        CHECK(st.used_fallback && st.admit_count + st.cand_count < k,
+              "cnt_admit + cnt_cand < k must trigger exact fallback");
+        verify_exact_topk(row.data(), out.data(), n, k, "edge cand underflow fallback");
+    }
+
+    // 5d. Exact early-exit when cnt_admit == k.
+    {
+        const int64_t n = 65536;
+        const int k = 2048;
+        std::vector<float> row(static_cast<size_t>(n), -10.0f);
+        // 2048 winners at 100.0f cover every stride-32 index (including 512+ sample slots),
+        // setting hi_outer = 100.0f with admit_count == k exactly.
+        for (int64_t i = 0; i < k; ++i) {
+            row[static_cast<size_t>(i * 32)] = 100.0f;
+        }
+        std::vector<int32_t> out(static_cast<size_t>(k));
+        const topk_gvr_stats st = topk_gvr_select_row_cpu(row.data(), out.data(), n, k);
+        CHECK(!st.used_fallback && st.admit_count == k, "cnt_admit == k exact early-exit");
+        verify_exact_topk(row.data(), out.data(), n, k, "edge exact admit == k");
+    }
+
+    // 5e. Minimum dispatch shape (ncols = 16384, k = 16) and k = ncols - 1 (lo_outer == 0).
+    {
+        std::mt19937 rng(888u);
+        std::normal_distribution<float> dist(0.0f, 1.0f);
+        std::vector<float> min_row(16384);
+        for (float & v : min_row) {
+            v = dist(rng);
+        }
+        std::vector<int32_t> min_out(16);
+        topk_gvr_select_row_cpu(min_row.data(), min_out.data(), 16384, 16);
+        verify_exact_topk(min_row.data(), min_out.data(), 16384, 16, "edge min dispatch 16384 k=16");
+
+        std::vector<int32_t> near_full(16383);
+        topk_gvr_select_row_cpu(min_row.data(), near_full.data(), 16384, 16383);
+        verify_exact_topk(min_row.data(), near_full.data(), 16384, 16383, "edge k == ncols - 1");
     }
 }
 

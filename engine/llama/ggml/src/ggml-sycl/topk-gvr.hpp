@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -114,12 +115,21 @@ static inline topk_gvr_window topk_gvr_compute_window(
     const float q     = k_f / nc_f;
     const float mu    = (s_f * k_f) / nc_f;
     const float var   = mu * (1.0f - q);
+#if defined(__SYCL_DEVICE_ONLY__)
+    const float sigma = sycl::max(1.0f, sycl::sqrt(var > 0.0f ? var : 0.0f));
+
+    const float hi_outer_r = sycl::floor(mu - TOPK_GVR_Z_OUTER * sigma) - 1.0f;
+    const float lo_outer_r = sycl::ceil(mu + TOPK_GVR_Z_OUTER * sigma) + 1.0f;
+    const float hi_inner_r = sycl::floor(mu - TOPK_GVR_Z_INNER * sigma);
+    const float lo_inner_r = sycl::ceil(mu + TOPK_GVR_Z_INNER * sigma);
+#else
     const float sigma = std::max(1.0f, std::sqrt(var > 0.0f ? var : 0.0f));
 
     const float hi_outer_r = std::floor(mu - TOPK_GVR_Z_OUTER * sigma) - 1.0f;
     const float lo_outer_r = std::ceil(mu + TOPK_GVR_Z_OUTER * sigma) + 1.0f;
     const float hi_inner_r = std::floor(mu - TOPK_GVR_Z_INNER * sigma);
     const float lo_inner_r = std::ceil(mu + TOPK_GVR_Z_INNER * sigma);
+#endif
 
     auto clamp_idx = [sample_count](float r) -> int {
         if (r < 0.0f) {
@@ -198,7 +208,7 @@ static inline int64_t topk_gvr_cand_cap(int64_t ncols, int k) {
 }
 
 static inline bool topk_gvr_should_dispatch(int64_t ncols, int64_t nrows, int k) {
-    if (nrows <= 0 || k < TOPK_GVR_MIN_K || ncols < TOPK_GVR_MIN_COLS || k >= ncols) {
+    if (nrows <= 0 || k < TOPK_GVR_MIN_K || ncols < TOPK_GVR_MIN_COLS || ncols > INT32_MAX || k >= ncols) {
         return false;
     }
     const int64_t cap = topk_gvr_cand_cap(ncols, k);
@@ -348,7 +358,7 @@ static inline topk_gvr_stats topk_gvr_select_row_cpu(
     st.admit_count = cnt_admit;
     st.cand_count  = cnt_cand;
 
-    if (cnt_admit > k || cnt_admit + cnt_cand < k || cnt_cand > cand_cap) {
+    if (cnt_admit > k || (cnt_admit < k && (cnt_cand > cand_cap || cnt_cand < k - cnt_admit))) {
         st.used_fallback = true;
         std::vector<uint32_t> all_keys(static_cast<size_t>(ncols));
         for (int64_t col = 0; col < ncols; ++col) {
