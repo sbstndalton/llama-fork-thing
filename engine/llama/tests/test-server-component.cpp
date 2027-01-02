@@ -2327,6 +2327,298 @@ static void test_responses_time_limit(testing & t) {
     t.assert_true("SSE matching reason", streamed.at("incomplete_details") == response.at("incomplete_details"));
 }
 
+static void test_server_slot_eviction_fixes(testing & t) {
+    namespace fs = std::filesystem;
+
+    // 1. Auto slot selection protects a hot 150K idle slot from both LRU fallback and low-f_keep LCP hijacking.
+    t.test("slot_select_protects_hot_150k_slot", [](testing & t) {
+        server_prompt p0;
+        server_prompt p1;
+        llama_tokens tok0(150000);
+        for (size_t i = 0; i < tok0.size(); i++) {
+            tok0[i] = i < 3000 ? (llama_token) (10 + i) : (llama_token) (10000 + (i % 5000));
+        }
+        p0.tokens = server_tokens(tok0, false);
+
+        llama_tokens tok1(2000, 777);
+        p1.tokens = server_tokens(tok1, false);
+
+        std::vector<server_slot_info> slots(2);
+        slots[0].id = 0;
+        slots[0].prompt = &p0;
+        slots[0].t_last_used = 100;
+        slots[1].id = 1;
+        slots[1].prompt = &p1;
+        slots[1].t_last_used = 200;
+
+        server_slot_sched sched;
+        sched.slot_prompt_similarity = 0.5f;
+
+        // Short 3.5K task shares 3K prefix with slot 0: f_sim = 0.857 (> 0.5), f_keep = 0.02 (< 0.25) -> must pick slot 1.
+        server_task shared_short(SERVER_TASK_TYPE_COMPLETION);
+        llama_tokens shared_toks(3500);
+        for (size_t i = 0; i < shared_toks.size(); i++) {
+            shared_toks[i] = i < 3000 ? (llama_token) (10 + i) : (llama_token) (90000 + i);
+        }
+        shared_short.tokens = server_tokens(shared_toks, false);
+        t.assert_equal("low f_keep short task picks slot 1", 1, sched.select(slots, shared_short, {}, nullptr).id_slot);
+
+        // Unrelated 2K task with id_slot=-1 -> bucketed LRU picks smaller slot 1 despite older t_last_used on slot 0.
+        server_task unrelated(SERVER_TASK_TYPE_COMPLETION);
+        unrelated.tokens = server_tokens(llama_tokens(2000, 555), false);
+        t.assert_equal("unrelated task LRU fallback picks slot 1", 1, sched.select(slots, unrelated, {}, nullptr).id_slot);
+
+        // Legitimate continuation of slot 0 (f_keep >= 0.25) still selects slot 0.
+        server_task cont(SERVER_TASK_TYPE_COMPLETION);
+        llama_tokens cont_toks = tok0;
+        cont_toks.push_back(42);
+        cont.tokens = server_tokens(cont_toks, false);
+        t.assert_equal("continuation selects slot 0", 0, sched.select(slots, cont, {}, nullptr).id_slot);
+
+        // Explicit id_slot = 0 still honors caller pinning.
+        unrelated.id_slot = 0;
+        t.assert_equal("explicit pin selects slot 0", 0, sched.select(slots, unrelated, {}, nullptr).id_slot);
+
+        // Normal same-tier slots still fall back to ascending t_last_used (LRU).
+        llama_tokens short0(1000, 111);
+        llama_tokens short1(2000, 222);
+        p0.tokens = server_tokens(short0, false);
+        p1.tokens = server_tokens(short1, false);
+        slots[0].t_last_used = 100;
+        slots[1].t_last_used = 200;
+        unrelated.id_slot = -1;
+        t.assert_equal("same-tier slots use LRU", 0, sched.select(slots, unrelated, {}, nullptr).id_slot);
+
+        // Empty slot still wins over any non-empty slot.
+        p1.tokens.clear();
+        t.assert_equal("empty slot wins", 1, sched.select(slots, unrelated, {}, nullptr).id_slot);
+    });
+
+    // 2. alloc() trims incoming interior checkpoints to fit limit_size instead of silently dropping the prompt.
+    t.test("alloc_trims_incoming_ckpts_before_drop", [](testing & t) {
+        server_prompt_cache cache(/*limit_size_mib=*/ 2, /*limit_tokens=*/ 262144);
+        server_prompt prompt;
+        prompt.tokens = server_tokens(llama_tokens(150000, 1), false);
+        for (int i = 1; i <= 8; i++) {
+            auto ckpt = std::make_shared<common_prompt_checkpoint>();
+            ckpt->n_tokens = i * 15000;
+            ckpt->pos_min  = 1;
+            ckpt->pos_max  = i * 15000;
+            ckpt->data_tgt.resize(61 * 1024);
+            prompt.checkpoints.push_back(std::move(ckpt));
+        }
+
+        // 1660 KiB main + 8 * 61 KiB ckpts = 2148 KiB > 2048 KiB limit.
+        server_prompt_cache_state * st = cache.alloc(prompt, 1660 * 1024, 0);
+        t.assert_true("allocated after trimming incoming ckpts", st != nullptr);
+        t.assert_true("stored state fits limit", st != nullptr && st->size() <= cache.limit_size);
+        t.assert_true("caller prompt checkpoints untouched", prompt.checkpoints.size() == 8);
+        if (st != nullptr) {
+            t.assert_equal("oldest ckpt kept", (int64_t) 15000, st->prompt.checkpoints.front()->n_tokens);
+            t.assert_equal("newest ckpt kept", (int64_t) 120000, st->prompt.checkpoints.back()->n_tokens);
+            t.assert_true("at least 2 ckpts kept", st->prompt.checkpoints.size() >= 2);
+        }
+
+        // Main + 3 ckpts exceeds limit (1900 + 183 = 2083 > 2048), while main + 2 endpoints fits (1900 + 122 = 2022 <= 2048).
+        server_prompt trim_to_two;
+        trim_to_two.tokens = server_tokens(llama_tokens(155000, 4), false);
+        for (int i = 1; i <= 5; i++) {
+            auto ckpt = std::make_shared<common_prompt_checkpoint>();
+            ckpt->n_tokens = i * 20000;
+            ckpt->data_tgt.resize(61 * 1024);
+            trim_to_two.checkpoints.push_back(std::move(ckpt));
+        }
+        server_prompt_cache_state * st2 = cache.alloc(trim_to_two, 1900 * 1024, 0);
+        t.assert_true("3-to-2 fallback allocated", st2 != nullptr);
+        if (st2 != nullptr) {
+            t.assert_equal("trimmed down to 2 endpoints", (size_t) 2, st2->prompt.checkpoints.size());
+            t.assert_equal("fallback oldest ckpt kept", (int64_t) 20000, st2->prompt.checkpoints.front()->n_tokens);
+            t.assert_equal("fallback newest ckpt kept", (int64_t) 100000, st2->prompt.checkpoints.back()->n_tokens);
+        }
+
+        // Main state alone exceeds limit -> still returns nullptr cleanly.
+        server_prompt huge;
+        huge.tokens = server_tokens(llama_tokens(160000, 2), false);
+        t.assert_true("over-limit main state skipped", cache.alloc(huge, 2100 * 1024, 0) == nullptr);
+
+        // Main + 2 endpoints still exceeds limit -> returns nullptr cleanly.
+        server_prompt tight;
+        tight.tokens = server_tokens(llama_tokens(160000, 3), false);
+        for (int i = 1; i <= 4; i++) {
+            auto ckpt = std::make_shared<common_prompt_checkpoint>();
+            ckpt->n_tokens = i * 10000;
+            ckpt->data_tgt.resize(61 * 1024);
+            tight.checkpoints.push_back(std::move(ckpt));
+        }
+        t.assert_true("main plus 2 endpoints over limit skipped", cache.alloc(tight, 2000 * 1024, 0) == nullptr);
+    });
+
+    // 3. Disk cache resists bursts of first-touch short (<= 4K) prompts when holding a long (> 16K) prompt.
+    t.test("disk_cache_scan_resistant_for_long_chat", [](testing & t) {
+        const fs::path dir = fs::temp_directory_path() / ("test-server-prompt-cache-scan-" + std::to_string(std::random_device{}()));
+        fs::create_directories(dir);
+        const std::string compat = "0123456789abcdef";
+
+        auto make_prompt_state = [](size_t n_tokens, llama_token fill, size_t size_main) {
+            server_prompt_cache_state res;
+            res.prompt.tokens = server_tokens(llama_tokens(n_tokens, fill), false);
+            res.data.main.assign(size_main, (uint8_t) (fill & 0xff));
+            return res;
+        };
+
+        const auto long_state = make_prompt_state(20000, 10, 4000);
+        // Estimate exact serialized bytes of long_state by saving with unlimited cap first.
+        size_t long_file_sz = 0;
+        {
+            server_prompt_cache_disk probe(dir.string(), compat, 0, false);
+            t.assert_true("save probe long", probe.save(long_state));
+            long_file_sz = probe.size();
+        }
+        const auto s1 = make_prompt_state(1000, 21, 1000);
+        const auto s2 = make_prompt_state(1000, 22, 1000);
+        size_t short_file_sz = 0;
+        {
+            server_prompt_cache_disk probe(dir.string(), compat, 0, false);
+            t.assert_true("save probe short", probe.save(s1));
+            short_file_sz = probe.size() - long_file_sz;
+        }
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+
+        // Room for 1 long entry + 1 short entry, NOT 2 short entries.
+        const size_t limit = long_file_sz + short_file_sz + 256;
+        {
+            server_prompt_cache_disk disk(dir.string(), compat, limit, false);
+            t.assert_true("save long chat", disk.save(long_state));
+            t.assert_true("save short 1", disk.save(s1));
+            t.assert_true("save short 2 evicts short 1 not long", disk.save(s2));
+            for (int i = 0; i < 6; i++) {
+                t.assert_true("burst short saves", disk.save(make_prompt_state(1000, 30 + i, 1000)));
+            }
+            server_prompt_cache_state loaded;
+            t.assert_true("long chat survives short burst", disk.load(long_state.prompt.tokens, 0, 100000, loaded));
+            t.assert_equal("loaded long token count", (size_t) 20000, loaded.prompt.tokens.size());
+        }
+
+        // Short prompt larger than remaining space after protected long entry is skipped without evicting long entry.
+        {
+            fs::remove_all(dir);
+            fs::create_directories(dir);
+            const size_t tight_limit = long_file_sz + 128;
+            server_prompt_cache_disk disk2(dir.string(), compat, tight_limit, false);
+            t.assert_true("save long tight", disk2.save(long_state));
+            t.assert_true("oversized short burst skipped", !disk2.save(s1));
+            t.assert_equal("quota skip recorded", (uint64_t) 1, disk2.get_stats().n_skips_quota);
+            server_prompt_cache_state loaded;
+            t.assert_true("long chat untouched in tight cache", disk2.load(long_state.prompt.tokens, 0, 100000, loaded));
+        }
+
+        // Promoted short entry resists eviction by a subsequent un-promoted short entry.
+        {
+            fs::remove_all(dir);
+            fs::create_directories(dir);
+            const size_t promo_limit = short_file_sz * 2 + 256;
+            server_prompt_cache_disk disk3(dir.string(), compat, promo_limit, false);
+            const auto s_hot = make_prompt_state(1000, 41, 1000);
+            const auto s_cold = make_prompt_state(1000, 42, 1000);
+            const auto s_new = make_prompt_state(1000, 43, 1000);
+            t.assert_true("save hot short", disk3.save(s_hot));
+            t.assert_true("save cold short", disk3.save(s_cold));
+            server_prompt_cache_state loaded;
+            t.assert_true("load promotes hot short", disk3.load(s_hot.prompt.tokens, 0, 100000, loaded));
+            // Make s_hot older on disk so refresh() orders it first; promoted must still protect it from eviction.
+            fs::last_write_time(dir / disk3.get_entries().back().name, fs::file_time_type::clock::now() - std::chrono::hours(1));
+            t.assert_true("save new short evicts un-promoted cold", disk3.save(s_new));
+            t.assert_true("promoted hot short survives despite older mtime", disk3.load(s_hot.prompt.tokens, 0, 100000, loaded));
+
+            // Growing the promoted short prompt by a turn must inherit promoted so it stays protected.
+            auto s_hot_ext = make_prompt_state(1000, 41, 1000);
+            s_hot_ext.prompt.tokens.push_back(999);
+            t.assert_true("save extended promoted short", disk3.save(s_hot_ext));
+            fs::last_write_time(dir / disk3.get_entries().back().name, fs::file_time_type::clock::now() - std::chrono::hours(1));
+            auto s_new2 = make_prompt_state(1000, 44, 1000);
+            t.assert_true("save another short evicts un-promoted entry", disk3.save(s_new2));
+            t.assert_true("extended promoted short survives eviction", disk3.load(s_hot_ext.prompt.tokens, 0, 100000, loaded));
+
+            // State carrying promoted=true from RAM eviction is treated as protected on disk.
+            fs::remove_all(dir);
+            fs::create_directories(dir);
+            server_prompt_cache_disk disk4(dir.string(), compat, promo_limit, false);
+            auto s_ram_promoted = make_prompt_state(1000, 51, 1000);
+            s_ram_promoted.promoted = true;
+            auto s_cold4 = make_prompt_state(1000, 52, 1000);
+            auto s_new4 = make_prompt_state(1000, 53, 1000);
+            t.assert_true("save ram-promoted short", disk4.save(s_ram_promoted));
+            t.assert_true("save cold short 4", disk4.save(s_cold4));
+            fs::last_write_time(dir / disk4.get_entries().front().name, fs::file_time_type::clock::now() - std::chrono::hours(1));
+            t.assert_true("save new short 4", disk4.save(s_new4));
+            t.assert_true("ram-promoted short survives on disk", disk4.load(s_ram_promoted.prompt.tokens, 0, 100000, loaded));
+        }
+
+        fs::remove_all(dir);
+    });
+
+    // 4. S3-FIFO probationary tier prevents GreedyDual-Size age-jump inversion from evicting an 80K chat.
+    t.test("s3fifo_prevents_age_jump_eviction_of_80k_chat", [](testing & t) {
+        server_prompt_cache cache(/*limit_size_mib=*/ 2, /*limit_tokens=*/ 524288);
+        // Chat A (80K, 1000 KiB) saved at age = 0.
+        t.assert_true("add chat A", cache_add(cache, 1, 80000, 900, 100));
+        // Chat B (120K, 1000 KiB) saved at age = 0.
+        t.assert_true("add chat B", cache_add(cache, 2, 120000, 900, 100));
+        // Simulate prior main-tier eviction raising global age far above Chat A's priority (~6.25).
+        cache.states.pop_back();
+        cache.age = 15.0;
+
+        // Insert ten 500-token one-hit wonders (120 KiB each); total exceeds remaining 1048 KiB.
+        for (int i = 0; i < 10; i++) {
+            t.assert_true("add one-hit wonder", cache_add(cache, 100 + i, 500, 100, 20));
+            t.assert_true("under limit", cache.size() <= cache.limit_size);
+        }
+
+        t.assert_true("80K chat A remains resident", cache_has(cache, 1));
+        t.assert_true("newest one-hit wonder resident", cache_has(cache, 109));
+        t.assert_true("oldest one-hit wonder evicted", !cache_has(cache, 100));
+
+        // Age must not be inflated further by probationary evictions.
+        t.assert_true("age unchanged by probationary evictions", cache.age == 15.0);
+    });
+
+    // 4b. First-touch short prompt cannot evict a protected 80K chat even when no other probationary entries exist.
+    t.test("s3fifo_blocks_short_first_touch_from_evicting_80k_chat", [](testing & t) {
+        server_prompt_cache cache(/*limit_size_mib=*/ 2, /*limit_tokens=*/ 524288);
+        t.assert_true("add large 80K chat", cache_add(cache, 1, 80000, 1800, 150));
+        cache.age = 100.0;
+        t.assert_true("short first-touch skipped", !cache_add(cache, 50, 500, 200, 0));
+        t.assert_true("80K chat still resident", cache_has(cache, 1));
+    });
+
+    // 4c. Rejected probationary admission must not erase an existing obsolete prefix.
+    t.test("rejected_probationary_admission_preserves_prefix", [](testing & t) {
+        server_prompt_cache cache(/*limit_size_mib=*/ 2, /*limit_tokens=*/ 524288);
+        t.assert_true("add large 80K chat", cache_add(cache, 1, 80000, 1800, 0));
+        t.assert_true("add small un-promoted prefix", cache_add(cache, 50, 500, 100, 0));
+        t.assert_true("prefix resident before", cache_has(cache, 50));
+
+        // Extending token 50 from 500 -> 600 tokens with size 300 KiB exceeds remaining 248 KiB after 80K chat.
+        t.assert_true("oversized extension rejected", !cache_add(cache, 50, 600, 300, 0));
+        t.assert_true("existing prefix preserved", cache_has(cache, 50));
+        t.assert_true("80K chat still resident", cache_has(cache, 1));
+    });
+
+    // 4d. server_prompt::promoted survives clone() and shift_tokens(), and is cleared by clear().
+    t.test("server_prompt_promoted_roundtrip_state", [](testing & t) {
+        server_prompt p;
+        p.tokens = server_tokens(llama_tokens(100, 7), false);
+        p.promoted = true;
+        auto cloned = p.clone();
+        t.assert_true("clone preserves promoted", cloned.promoted);
+        cloned.shift_tokens(llama_tokens(50, 8));
+        t.assert_true("shift_tokens preserves promoted", cloned.promoted);
+        cloned.clear();
+        t.assert_true("clear resets promoted", !cloned.promoted);
+    });
+}
+
 static void test_server_slot_sched_paused(testing & t) {
     server_prompt prompt;
     server_slot_sched sched;
@@ -2382,6 +2674,7 @@ int main(int argc, char ** argv) {
     t.test("lora_helpers",                    test_lora_helpers);
     t.test("server_prompt_reuse",             test_server_prompt_reuse);
     t.test("server_slot_sched_paused",        test_server_slot_sched_paused);
+    t.test("server_slot_eviction_fixes",      test_server_slot_eviction_fixes);
     t.test("server_pipe",                     test_server_pipe);
     t.test("server_response_terminate",       test_server_response_terminate);
     t.test("server_queue_deferred_order",     test_server_queue_deferred_order);

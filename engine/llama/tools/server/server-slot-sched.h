@@ -34,6 +34,7 @@ struct server_prompt {
     int32_t loop_depth    = 1;
     float   loop_cd_omega = 0.0f;
     bool    allow_ssd_spill = true;
+    bool    promoted        = false;
 
     // tokens before the first user message (the system prompt), -1 if not known
     // the disk cache keeps a checkpoint there, other prompts with the same system prompt can use it
@@ -44,6 +45,7 @@ struct server_prompt {
         tokens.clear();
         checkpoints.clear();
         allow_ssd_spill = true;
+        promoted        = false;
         n_system = -1;
         last_user_pos = -1;
     }
@@ -51,8 +53,10 @@ struct server_prompt {
     // HIGH 2 / LOW 5: Context shift discards old tokens while preserving allow_ssd_spill opt-out taint.
     void shift_tokens(const llama_tokens & new_tokens) {
         const bool keep_allow_ssd_spill = allow_ssd_spill;
+        const bool keep_promoted        = promoted;
         clear();
         allow_ssd_spill = keep_allow_ssd_spill;
+        promoted        = keep_promoted;
         tokens.insert(new_tokens);
     }
 
@@ -68,6 +72,7 @@ struct server_prompt {
             loop_depth,
             loop_cd_omega,
             allow_ssd_spill,
+            promoted,
             n_system,
             last_user_pos,
         };
@@ -102,6 +107,9 @@ struct server_prompt_cache_state {
     // a task has used only the start of it, see server_prompt_cache::load()
     bool leftover = false;
 
+    // true after a cache hit (or inherited on extension), separating promoted entries from probationary first-touch entries
+    bool promoted = false;
+
     size_t size() const {
         size_t res = data.size();
 
@@ -125,6 +133,9 @@ struct server_prompt_cache_disk_entry {
 
     // empty for unreadable files and other compat ids, these still count towards the size limit
     server_tokens tokens;
+
+    // in-memory hit bit so reused entries resist scan eviction without changing the on-disk format
+    bool promoted = false;
 };
 
 struct server_prompt_cache_disk {

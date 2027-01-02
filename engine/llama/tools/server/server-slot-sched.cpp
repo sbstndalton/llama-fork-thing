@@ -13,6 +13,65 @@
 #include <iterator>
 #include <regex>
 
+static constexpr float   SLOT_SIM_MIN_KEEP_RATIO   = 0.25f;
+static constexpr size_t  CACHE_PROBATION_MAX_TOKS  = 4096;
+static constexpr size_t  CACHE_PROTECT_MIN_TOKS    = 16384;
+static constexpr size_t  CACHE_PROBATION_SLICE_PCT = 15;
+
+static int slot_token_tier(int32_t n_tokens) {
+    if (n_tokens <= 0) {
+        return 0;
+    }
+    if ((size_t) n_tokens <= CACHE_PROBATION_MAX_TOKS) {
+        return 1;
+    }
+    if ((size_t) n_tokens <= CACHE_PROTECT_MIN_TOKS) {
+        return 2;
+    }
+    return 3;
+}
+
+static bool disk_entry_is_protected(const server_prompt_cache_disk_entry & entry) {
+    return entry.promoted || entry.tokens.size() > CACHE_PROTECT_MIN_TOKS;
+}
+
+static bool disk_entry_is_small_probation(const server_prompt_cache_disk_entry & entry) {
+    return !entry.promoted && entry.tokens.size() <= CACHE_PROBATION_MAX_TOKS;
+}
+
+static bool cache_state_is_protected(const server_prompt_cache_state & state) {
+    return state.promoted || (size_t) state.prompt.n_tokens() > CACHE_PROTECT_MIN_TOKS;
+}
+
+static size_t sat_add(size_t a, size_t b) {
+    return a > SIZE_MAX - b ? SIZE_MAX : a + b;
+}
+
+static bool is_obsolete_disk_prefix(const server_prompt_cache_disk_entry & entry, const server_tokens & tokens) {
+    const size_t n_cur = entry.tokens.size();
+    return 0 < n_cur && n_cur < tokens.size() && tokens.get_common_prefix(entry.tokens) == n_cur;
+}
+
+static std::list<std::shared_ptr<const common_prompt_checkpoint>>::iterator find_tightest_interior_ckpt(
+        std::list<std::shared_ptr<const common_prompt_checkpoint>> & ckpts, size_t min_keep) {
+    if (ckpts.size() <= min_keep) {
+        return ckpts.end();
+    }
+    // protect the oldest checkpoint; protect newest two when min_keep >= 3, else newest one
+    const size_t n_protect_tail = min_keep >= 3 ? 2 : 1;
+    const auto it_end = std::prev(ckpts.end(), n_protect_tail);
+    auto best_ckpt = ckpts.end();
+    int64_t best_span = 0;
+    for (auto c = std::next(ckpts.begin()); c != it_end; ++c) {
+        const int64_t span = (*std::next(c))->n_tokens - (*std::prev(c))->n_tokens;
+        if (best_ckpt == ckpts.end() || span < best_span) {
+            best_ckpt = c;
+            best_span = span;
+        }
+    }
+    return best_ckpt;
+}
+
 //
 // server_prompt
 //
@@ -223,7 +282,8 @@ void server_prompt_cache_disk::refresh() {
 
             if (it != known.end() && !it->tokens.empty()) {
                 // the header of a known file is not read again
-                entry.tokens = std::move(it->tokens);
+                entry.tokens   = std::move(it->tokens);
+                entry.promoted = it->promoted;
                 known.erase(it);
             } else {
                 try {
@@ -277,7 +337,8 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::remove(
 
 void server_prompt_cache_disk::touch(entry_list::iterator it) {
     std::error_code ec;
-    it->t_used = fs::file_time_type::clock::now();
+    it->t_used   = fs::file_time_type::clock::now();
+    it->promoted = true;
     fs::last_write_time(dir / it->name, it->t_used, ec);
 
     entries.splice(entries.end(), entries, it);
@@ -376,6 +437,31 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
         }
     }
 
+    // Do not let a burst of first-touch short prompts evict protected (> 16K or promoted) entries.
+    // Inherit promoted from state.promoted or any obsolete disk prefix being replaced by this turn.
+    bool inherited_promoted = state.promoted || state.prompt.promoted;
+    for (const auto & cur : entries) {
+        if (is_obsolete_disk_prefix(cur, tokens) && cur.promoted) {
+            inherited_promoted = true;
+            break;
+        }
+    }
+    const bool incoming_is_small_probation = !inherited_promoted && tokens.size() <= CACHE_PROBATION_MAX_TOKS;
+    if (limit_size > 0 && incoming_is_small_probation) {
+        size_t bytes_protected = 0;
+        for (const auto & cur : entries) {
+            if (!is_obsolete_disk_prefix(cur, tokens) && disk_entry_is_protected(cur)) {
+                bytes_protected = sat_add(bytes_protected, cur.size);
+            }
+        }
+        if (bytes_protected > 0 && bytes_protected > limit_size - size_file) {
+            stats.n_skips_quota++;
+            SRV_TRC(" - skipping first-touch short prompt (%zu tokens, %.3f MiB) to protect disk cache entries\n",
+                    tokens.size(), size_file / (1024.0 * 1024.0));
+            return false;
+        }
+    }
+
     const int64_t t_start = ggml_time_us();
 
     const fs::path path     = dir / name;
@@ -432,20 +518,45 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
     entry.tokens = server_tokens::deserialize(packed, has_mtmd);
 
     for (auto it = entries.begin(); it != entries.end();) {
-        const size_t n_cur = it->tokens.size();
-        if (0 < n_cur && n_cur < tokens.size() && tokens.get_common_prefix(it->tokens) == n_cur) {
-            SRV_TRC(" - removing obsolete prompt with length %zu from disk, '%s'\n", n_cur, it->name.c_str());
+        if (is_obsolete_disk_prefix(*it, tokens)) {
+            SRV_TRC(" - removing obsolete prompt with length %zu from disk, '%s'\n", it->tokens.size(), it->name.c_str());
+            inherited_promoted = inherited_promoted || it->promoted;
             it = remove(it);
         } else {
             ++it;
         }
     }
+    entry.promoted = inherited_promoted;
 
     if (limit_size > 0) {
+        auto pick_disk_victim = [&]() -> entry_list::iterator {
+            // Pass 1: oldest un-promoted small entry (includes other-compat/unreadable entries)
+            for (auto it = entries.begin(); it != entries.end(); ++it) {
+                if (disk_entry_is_small_probation(*it)) {
+                    return it;
+                }
+            }
+            // Pass 2: oldest remaining un-promoted entry up to the protection threshold
+            for (auto it = entries.begin(); it != entries.end(); ++it) {
+                if (!disk_entry_is_protected(*it)) {
+                    return it;
+                }
+            }
+            // Pass 3: only non-probationary incoming prompts may displace protected entries
+            if (!incoming_is_small_probation && !entries.empty()) {
+                return entries.begin();
+            }
+            return entries.end();
+        };
+
         while (!entries.empty() && size() > limit_size - size_file) {
-            SRV_TRC(" - making room on disk, removing oldest file '%s' (size = %.3f MiB)\n",
-                    entries.front().name.c_str(), entries.front().size / (1024.0 * 1024.0));
-            remove(entries.begin());
+            const auto it_victim = pick_disk_victim();
+            if (it_victim == entries.end()) {
+                break;
+            }
+            SRV_TRC(" - making room on disk, removing '%s' (%zu tokens, size = %.3f MiB)\n",
+                    it_victim->name.c_str(), it_victim->tokens.size(), it_victim->size / (1024.0 * 1024.0));
+            remove(it_victim);
             stats.n_evictions++;
         }
     }
@@ -700,27 +811,90 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     // calculate checkpoints size to see if it will fit with the prompt
     size_t checkpoints_size = 0;
     for (const auto & ckpt : prompt.checkpoints) {
-        checkpoints_size += ckpt->size();
+        checkpoints_size = sat_add(checkpoints_size, ckpt->size());
     }
 
-    const size_t state_size_new = state_size_tgt + state_size_dft + checkpoints_size;
+    const bool base_over_limit = limit_size > 0 &&
+            (state_size_tgt > limit_size || state_size_dft > limit_size - state_size_tgt);
+    size_t state_size_new = sat_add(sat_add(state_size_tgt, state_size_dft), checkpoints_size);
+
+    server_prompt prompt_trimmed;
+    const server_prompt * prompt_to_store = &prompt;
+
+    // If only checkpoints push an incoming prompt over limit_size, trim tightest interior
+    // checkpoints on a copy (down to oldest + newest two, then oldest + newest) before giving up.
+    if (limit_size > 0 && !base_over_limit && prompt.checkpoints.size() > 2 &&
+            (checkpoints_size > limit_size - (state_size_tgt + state_size_dft))) {
+        prompt_trimmed = prompt.clone();
+        size_t n_incoming_trimmed     = 0;
+        size_t bytes_incoming_trimmed = 0;
+        while (state_size_new > limit_size) {
+            auto it_ckpt = find_tightest_interior_ckpt(prompt_trimmed.checkpoints, 3);
+            if (it_ckpt == prompt_trimmed.checkpoints.end()) {
+                it_ckpt = find_tightest_interior_ckpt(prompt_trimmed.checkpoints, 2);
+            }
+            if (it_ckpt == prompt_trimmed.checkpoints.end()) {
+                break;
+            }
+            const size_t freed = (*it_ckpt)->size();
+            prompt_trimmed.checkpoints.erase(it_ckpt);
+            state_size_new         -= freed;
+            bytes_incoming_trimmed += freed;
+            n_incoming_trimmed++;
+        }
+        if (n_incoming_trimmed > 0) {
+            SRV_TRC(" - trimmed %zu incoming context checkpoint(s) (%.3f MiB) to fit cache limit\n",
+                    n_incoming_trimmed, bytes_incoming_trimmed / (1024.0 * 1024.0));
+        }
+        prompt_to_store = &prompt_trimmed;
+    }
 
     // skip over-limit entries to avoid disturbing the cache
-    if (limit_size > 0 && state_size_new > limit_size) {
+    if (limit_size > 0 && (base_over_limit || state_size_new > limit_size)) {
         SRV_WRN(" - prompt state size %.3f MiB exceeds cache size limit %.3f MiB, skipping\n",
                 state_size_new / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
         return nullptr;
     }
 
-    // remove any cached prompts that are fully contained in the current prompt
+    auto is_obsolete_ram_prefix = [&](const server_prompt_cache_state & s) {
+        const int len = s.prompt.tokens.get_common_prefix(prompt.tokens);
+        return len == (int) s.prompt.tokens.size() &&
+                are_lora_equal(s.prompt.lora, prompt.lora) &&
+                are_loop_equal(s.prompt.loop_depth, s.prompt.loop_cd_omega, prompt.loop_depth, prompt.loop_cd_omega);
+    };
+
+    // Read-only pass: determine inherited promoted bit before deciding admission so a rejected
+    // prompt never destroys previously cached obsolete prefixes.
+    bool inherited_promoted = prompt.promoted;
+    for (const auto & s : states) {
+        if (is_obsolete_ram_prefix(s) && (s.promoted || s.prompt.promoted)) {
+            inherited_promoted = true;
+            break;
+        }
+    }
+
+    // Protect existing long (> 16K) or promoted conversations from being displaced by a first-touch short entry
+    const bool incoming_is_probationary = !inherited_promoted && (size_t) prompt_to_store->n_tokens() <= CACHE_PROTECT_MIN_TOKS;
+    if (limit_size > 0 && incoming_is_probationary) {
+        size_t protected_bytes = 0;
+        for (const auto & s : states) {
+            if (cache_state_is_protected(s)) {
+                protected_bytes = sat_add(protected_bytes, s.size());
+            }
+        }
+        if (protected_bytes > 0 && state_size_new > limit_size - std::min(limit_size, protected_bytes)) {
+            SRV_TRC(" - skipping first-touch probationary prompt (%d tokens, %.3f MiB) to protect cached conversations\n",
+                    prompt_to_store->n_tokens(), state_size_new / (1024.0 * 1024.0));
+            return nullptr;
+        }
+    }
+
+    // Admitted: now remove any cached prompts that are fully contained in the current prompt
     for (auto it = states.begin(); it != states.end();) {
-        const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
+        if (is_obsolete_ram_prefix(*it)) {
+            SRV_TRC(" - removing obsolete cached prompt with length %d\n", it->prompt.n_tokens());
 
-        if (len == (int) it->prompt.tokens.size() &&
-                are_lora_equal(it->prompt.lora, prompt.lora) &&
-                are_loop_equal(it->prompt.loop_depth, it->prompt.loop_cd_omega, prompt.loop_depth, prompt.loop_cd_omega)) {
-            SRV_TRC(" - removing obsolete cached prompt with length %d\n", len);
-
+            inherited_promoted = inherited_promoted || it->promoted || it->prompt.promoted;
             it = states.erase(it);
         } else {
             ++it;
@@ -757,14 +931,16 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     }
 
     states.push_back({
-        /*.prompt =*/ prompt.clone(),
+        /*.prompt =*/ prompt_to_store == &prompt_trimmed ? std::move(prompt_trimmed) : prompt.clone(),
         /*.data   =*/ {
             /*.main =*/ std::move(state_data_tgt),
             /*.drft =*/ std::move(state_data_dft),
         },
     });
 
-    states.back().priority = age + get_value(states.back());
+    states.back().promoted        = inherited_promoted;
+    states.back().prompt.promoted = inherited_promoted;
+    states.back().priority        = age + get_value(states.back());
 
     return &states.back();
 }
@@ -800,6 +976,45 @@ double server_prompt_cache::get_value(const server_prompt_cache_state & state) {
 }
 
 bool server_prompt_cache::evict(const char * reason, bool allow_trim, size_t * n_trimmed, size_t * bytes_trimmed) {
+    // Classify entries into S3-FIFO probationary (un-promoted, <= 16K) vs protected (promoted or > 16K).
+    bool   has_protected      = false;
+    size_t probationary_bytes = 0;
+    auto   it_prob_oldest     = states.end();
+    for (auto it = states.begin(); it != states.end(); ++it) {
+        if (cache_state_is_protected(*it)) {
+            if (&*it != keep) {
+                has_protected = true;
+            }
+        } else {
+            probationary_bytes += it->size();
+            if (&*it != keep && it_prob_oldest == states.end()) {
+                it_prob_oldest = it;
+            }
+        }
+    }
+
+    const size_t probation_cap = (limit_size / 100) * CACHE_PROBATION_SLICE_PCT +
+                                 ((limit_size % 100) * CACHE_PROBATION_SLICE_PCT) / 100;
+    const bool probation_over_slice = limit_size > 0 && probationary_bytes > probation_cap;
+
+    auto evict_probationary_fifo = [&]() {
+        SRV_WRN(" - %s, removing oldest probationary entry (%d tokens, size = %.3f MiB)\n",
+                reason, it_prob_oldest->prompt.n_tokens(), it_prob_oldest->size() / (1024.0 * 1024.0));
+        // Do not advance global `age` on probationary eviction so one-hit wonders cannot poison priorities.
+        save_to_disk(*it_prob_oldest);
+        if (on_evict) {
+            on_evict(std::move(*it_prob_oldest));
+        }
+        states.erase(it_prob_oldest);
+    };
+
+    // If the probationary tier exceeds its target slice while protected entries exist, reclaim it FIFO
+    // before trimming checkpoints off protected entries or invoking global GreedyDual-Size eviction.
+    if (has_protected && it_prob_oldest != states.end() && probation_over_slice) {
+        evict_probationary_fifo();
+        return true;
+    }
+
     if (allow_trim && trim_ckpts_min > 0) {
         const size_t min_keep = std::max<size_t>(3, (size_t) trim_ckpts_min);
 
@@ -839,6 +1054,13 @@ bool server_prompt_cache::evict(const char * reason, bool allow_trim, size_t * n
             }
             return true;
         }
+    }
+
+    // Even below the slice target, evict probationary entries FIFO before protected entries
+    // so an age-jump from a prior main-tier eviction can never evict an older long chat first.
+    if (has_protected && it_prob_oldest != states.end()) {
+        evict_probationary_fifo();
+        return true;
     }
 
     auto it_min = states.end();
@@ -926,7 +1148,9 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         server_prompt_cache_state state;
         if (disk->load(tokens_new, lcp_best, n_ctx_slot, state, f_keep_best)) {
             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_DISK_LOAD__\n");
-            state.prompt.lora = disk->lora;
+            state.prompt.lora     = disk->lora;
+            state.promoted        = true;
+            state.prompt.promoted = true;
             lcp_best = state.prompt.tokens.get_common_prefix(tokens_new);
             states.push_back(std::move(state));
             it_found = std::prev(states.cend());
@@ -985,12 +1209,15 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         const int n_tokens_rest   = n_tokens_cached - lcp_best;
         if (n_tokens_rest > std::min(n_tokens_cached / 10, 8192)) {
             SRV_INF(" - the task uses %d of %d tokens, the cached prompt is kept\n", lcp_best, n_tokens_cached);
-            it_best->priority = age + get_value(*it_best);
+            it_best->priority        = age + get_value(*it_best);
+            it_best->promoted        = true;
+            it_best->prompt.promoted = true;
             drop_leftovers(*it_best);
             it_best->leftover = true;
             prompt = it_best->prompt.clone();
         } else {
             prompt = std::move(it_best->prompt);
+            prompt.promoted = true;
             states.erase(it_best);
         }
 
@@ -1043,8 +1270,10 @@ static std::vector<const server_slot_info *> get_free_slot_infos(const std::vect
     }
 
     std::stable_sort(free_slots.begin(), free_slots.end(), [](const server_slot_info * a, const server_slot_info * b) {
-        if ((a->prompt->n_tokens() == 0) != (b->prompt->n_tokens() == 0)) {
-            return a->prompt->n_tokens() == 0;
+        const int tier_a = slot_token_tier(a->prompt->n_tokens());
+        const int tier_b = slot_token_tier(b->prompt->n_tokens());
+        if (tier_a != tier_b) {
+            return tier_a < tier_b;
         }
         return a->t_last_used < b->t_last_used;
     });
@@ -1129,9 +1358,17 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
             // fraction of the Longest Common Prefix length with respect to the input prompt length
             const size_t lcp_len = tokens.get_common_prefix(task.tokens);
-            const float f_sim_cur = float(lcp_len) / task.tokens.size();
+            const float f_sim_cur  = float(lcp_len) / task.tokens.size();
+            const float f_keep_cur = float(lcp_len) / tokens.size();
 
-            SLT_TRC(slot, " - checking sim = %.3f (%zu/%zu) > %.3f\n", f_sim_cur, lcp_len, task.tokens.size(), slot_prompt_similarity);
+            SLT_TRC(slot, " - checking sim = %.3f (%zu/%zu) > %.3f, f_keep = %.3f\n",
+                    f_sim_cur, lcp_len, task.tokens.size(), slot_prompt_similarity, f_keep_cur);
+
+            // Prevent a short task sharing a common prefix from hijacking a much longer idle slot
+            if (task.id_slot == -1 && f_keep_cur < SLOT_SIM_MIN_KEEP_RATIO) {
+                SLT_TRC(slot, " - skipping, f_keep = %.3f < %.3f\n", f_keep_cur, SLOT_SIM_MIN_KEEP_RATIO);
+                continue;
+            }
 
             // select the current slot if the criteria match
             if (f_sim_cur > f_sim_best && f_sim_cur > slot_prompt_similarity) {
