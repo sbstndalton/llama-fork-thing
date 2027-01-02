@@ -43,6 +43,10 @@ static bool cache_state_is_protected(const server_prompt_cache_state & state) {
     return state.promoted || (size_t) state.prompt.n_tokens() > CACHE_PROTECT_MIN_TOKS;
 }
 
+static size_t sat_add(size_t a, size_t b) {
+    return a > SIZE_MAX - b ? SIZE_MAX : a + b;
+}
+
 static bool is_obsolete_disk_prefix(const server_prompt_cache_disk_entry & entry, const server_tokens & tokens) {
     const size_t n_cur = entry.tokens.size();
     return 0 < n_cur && n_cur < tokens.size() && tokens.get_common_prefix(entry.tokens) == n_cur;
@@ -434,12 +438,20 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
     }
 
     // Do not let a burst of first-touch short prompts evict protected (> 16K or promoted) entries.
-    const bool incoming_is_small_probation = tokens.size() <= CACHE_PROBATION_MAX_TOKS;
+    // Inherit promoted from state.promoted or any obsolete disk prefix being replaced by this turn.
+    bool inherited_promoted = state.promoted || state.prompt.promoted;
+    for (const auto & cur : entries) {
+        if (is_obsolete_disk_prefix(cur, tokens) && cur.promoted) {
+            inherited_promoted = true;
+            break;
+        }
+    }
+    const bool incoming_is_small_probation = !inherited_promoted && tokens.size() <= CACHE_PROBATION_MAX_TOKS;
     if (limit_size > 0 && incoming_is_small_probation) {
         size_t bytes_protected = 0;
         for (const auto & cur : entries) {
             if (!is_obsolete_disk_prefix(cur, tokens) && disk_entry_is_protected(cur)) {
-                bytes_protected += cur.size;
+                bytes_protected = sat_add(bytes_protected, cur.size);
             }
         }
         if (bytes_protected > 0 && bytes_protected > limit_size - size_file) {
@@ -508,11 +520,13 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
     for (auto it = entries.begin(); it != entries.end();) {
         if (is_obsolete_disk_prefix(*it, tokens)) {
             SRV_TRC(" - removing obsolete prompt with length %zu from disk, '%s'\n", it->tokens.size(), it->name.c_str());
+            inherited_promoted = inherited_promoted || it->promoted;
             it = remove(it);
         } else {
             ++it;
         }
     }
+    entry.promoted = inherited_promoted;
 
     if (limit_size > 0) {
         auto pick_disk_victim = [&]() -> entry_list::iterator {
@@ -797,21 +811,20 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     // calculate checkpoints size to see if it will fit with the prompt
     size_t checkpoints_size = 0;
     for (const auto & ckpt : prompt.checkpoints) {
-        checkpoints_size += ckpt->size();
+        checkpoints_size = sat_add(checkpoints_size, ckpt->size());
     }
 
     const bool base_over_limit = limit_size > 0 &&
             (state_size_tgt > limit_size || state_size_dft > limit_size - state_size_tgt);
-    size_t state_size_new = state_size_tgt + state_size_dft + checkpoints_size;
+    size_t state_size_new = sat_add(sat_add(state_size_tgt, state_size_dft), checkpoints_size);
 
     server_prompt prompt_trimmed;
     const server_prompt * prompt_to_store = &prompt;
 
     // If only checkpoints push an incoming prompt over limit_size, trim tightest interior
     // checkpoints on a copy (down to oldest + newest two, then oldest + newest) before giving up.
-    if (limit_size > 0 && !base_over_limit &&
+    if (limit_size > 0 && !base_over_limit && prompt.checkpoints.size() > 2 &&
             (checkpoints_size > limit_size - (state_size_tgt + state_size_dft))) {
-        state_size_new = state_size_tgt + state_size_dft + checkpoints_size;
         prompt_trimmed = prompt.clone();
         size_t n_incoming_trimmed     = 0;
         size_t bytes_incoming_trimmed = 0;
@@ -843,20 +856,20 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         return nullptr;
     }
 
-    // remove any cached prompts that are fully contained in the current prompt
-    bool inherited_promoted = false;
-    for (auto it = states.begin(); it != states.end();) {
-        const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
+    auto is_obsolete_ram_prefix = [&](const server_prompt_cache_state & s) {
+        const int len = s.prompt.tokens.get_common_prefix(prompt.tokens);
+        return len == (int) s.prompt.tokens.size() &&
+                are_lora_equal(s.prompt.lora, prompt.lora) &&
+                are_loop_equal(s.prompt.loop_depth, s.prompt.loop_cd_omega, prompt.loop_depth, prompt.loop_cd_omega);
+    };
 
-        if (len == (int) it->prompt.tokens.size() &&
-                are_lora_equal(it->prompt.lora, prompt.lora) &&
-                are_loop_equal(it->prompt.loop_depth, it->prompt.loop_cd_omega, prompt.loop_depth, prompt.loop_cd_omega)) {
-            SRV_TRC(" - removing obsolete cached prompt with length %d\n", len);
-
-            inherited_promoted = inherited_promoted || it->promoted;
-            it = states.erase(it);
-        } else {
-            ++it;
+    // Read-only pass: determine inherited promoted bit before deciding admission so a rejected
+    // prompt never destroys previously cached obsolete prefixes.
+    bool inherited_promoted = prompt.promoted;
+    for (const auto & s : states) {
+        if (is_obsolete_ram_prefix(s) && (s.promoted || s.prompt.promoted)) {
+            inherited_promoted = true;
+            break;
         }
     }
 
@@ -866,13 +879,25 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         size_t protected_bytes = 0;
         for (const auto & s : states) {
             if (cache_state_is_protected(s)) {
-                protected_bytes += s.size();
+                protected_bytes = sat_add(protected_bytes, s.size());
             }
         }
         if (protected_bytes > 0 && state_size_new > limit_size - std::min(limit_size, protected_bytes)) {
             SRV_TRC(" - skipping first-touch probationary prompt (%d tokens, %.3f MiB) to protect cached conversations\n",
                     prompt_to_store->n_tokens(), state_size_new / (1024.0 * 1024.0));
             return nullptr;
+        }
+    }
+
+    // Admitted: now remove any cached prompts that are fully contained in the current prompt
+    for (auto it = states.begin(); it != states.end();) {
+        if (is_obsolete_ram_prefix(*it)) {
+            SRV_TRC(" - removing obsolete cached prompt with length %d\n", it->prompt.n_tokens());
+
+            inherited_promoted = inherited_promoted || it->promoted || it->prompt.promoted;
+            it = states.erase(it);
+        } else {
+            ++it;
         }
     }
 
@@ -913,8 +938,9 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         },
     });
 
-    states.back().promoted = inherited_promoted;
-    states.back().priority = age + get_value(states.back());
+    states.back().promoted        = inherited_promoted;
+    states.back().prompt.promoted = inherited_promoted;
+    states.back().priority        = age + get_value(states.back());
 
     return &states.back();
 }
@@ -1122,8 +1148,9 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         server_prompt_cache_state state;
         if (disk->load(tokens_new, lcp_best, n_ctx_slot, state, f_keep_best)) {
             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_DISK_LOAD__\n");
-            state.prompt.lora = disk->lora;
-            state.promoted    = true;
+            state.prompt.lora     = disk->lora;
+            state.promoted        = true;
+            state.prompt.promoted = true;
             lcp_best = state.prompt.tokens.get_common_prefix(tokens_new);
             states.push_back(std::move(state));
             it_found = std::prev(states.cend());
@@ -1182,13 +1209,15 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         const int n_tokens_rest   = n_tokens_cached - lcp_best;
         if (n_tokens_rest > std::min(n_tokens_cached / 10, 8192)) {
             SRV_INF(" - the task uses %d of %d tokens, the cached prompt is kept\n", lcp_best, n_tokens_cached);
-            it_best->priority = age + get_value(*it_best);
-            it_best->promoted = true;
+            it_best->priority        = age + get_value(*it_best);
+            it_best->promoted        = true;
+            it_best->prompt.promoted = true;
             drop_leftovers(*it_best);
             it_best->leftover = true;
             prompt = it_best->prompt.clone();
         } else {
             prompt = std::move(it_best->prompt);
+            prompt.promoted = true;
             states.erase(it_best);
         }
 

@@ -2419,6 +2419,23 @@ static void test_server_slot_eviction_fixes(testing & t) {
             t.assert_true("at least 2 ckpts kept", st->prompt.checkpoints.size() >= 2);
         }
 
+        // Main + 3 ckpts exceeds limit (1900 + 183 = 2083 > 2048), while main + 2 endpoints fits (1900 + 122 = 2022 <= 2048).
+        server_prompt trim_to_two;
+        trim_to_two.tokens = server_tokens(llama_tokens(155000, 4), false);
+        for (int i = 1; i <= 5; i++) {
+            auto ckpt = std::make_shared<common_prompt_checkpoint>();
+            ckpt->n_tokens = i * 20000;
+            ckpt->data_tgt.resize(61 * 1024);
+            trim_to_two.checkpoints.push_back(std::move(ckpt));
+        }
+        server_prompt_cache_state * st2 = cache.alloc(trim_to_two, 1900 * 1024, 0);
+        t.assert_true("3-to-2 fallback allocated", st2 != nullptr);
+        if (st2 != nullptr) {
+            t.assert_equal("trimmed down to 2 endpoints", (size_t) 2, st2->prompt.checkpoints.size());
+            t.assert_equal("fallback oldest ckpt kept", (int64_t) 20000, st2->prompt.checkpoints.front()->n_tokens);
+            t.assert_equal("fallback newest ckpt kept", (int64_t) 100000, st2->prompt.checkpoints.back()->n_tokens);
+        }
+
         // Main state alone exceeds limit -> still returns nullptr cleanly.
         server_prompt huge;
         huge.tokens = server_tokens(llama_tokens(160000, 2), false);
@@ -2513,6 +2530,29 @@ static void test_server_slot_eviction_fixes(testing & t) {
             fs::last_write_time(dir / disk3.get_entries().back().name, fs::file_time_type::clock::now() - std::chrono::hours(1));
             t.assert_true("save new short evicts un-promoted cold", disk3.save(s_new));
             t.assert_true("promoted hot short survives despite older mtime", disk3.load(s_hot.prompt.tokens, 0, 100000, loaded));
+
+            // Growing the promoted short prompt by a turn must inherit promoted so it stays protected.
+            auto s_hot_ext = make_prompt_state(1000, 41, 1000);
+            s_hot_ext.prompt.tokens.push_back(999);
+            t.assert_true("save extended promoted short", disk3.save(s_hot_ext));
+            fs::last_write_time(dir / disk3.get_entries().back().name, fs::file_time_type::clock::now() - std::chrono::hours(1));
+            auto s_new2 = make_prompt_state(1000, 44, 1000);
+            t.assert_true("save another short evicts un-promoted entry", disk3.save(s_new2));
+            t.assert_true("extended promoted short survives eviction", disk3.load(s_hot_ext.prompt.tokens, 0, 100000, loaded));
+
+            // State carrying promoted=true from RAM eviction is treated as protected on disk.
+            fs::remove_all(dir);
+            fs::create_directories(dir);
+            server_prompt_cache_disk disk4(dir.string(), compat, promo_limit, false);
+            auto s_ram_promoted = make_prompt_state(1000, 51, 1000);
+            s_ram_promoted.promoted = true;
+            auto s_cold4 = make_prompt_state(1000, 52, 1000);
+            auto s_new4 = make_prompt_state(1000, 53, 1000);
+            t.assert_true("save ram-promoted short", disk4.save(s_ram_promoted));
+            t.assert_true("save cold short 4", disk4.save(s_cold4));
+            fs::last_write_time(dir / disk4.get_entries().front().name, fs::file_time_type::clock::now() - std::chrono::hours(1));
+            t.assert_true("save new short 4", disk4.save(s_new4));
+            t.assert_true("ram-promoted short survives on disk", disk4.load(s_ram_promoted.prompt.tokens, 0, 100000, loaded));
         }
 
         fs::remove_all(dir);
@@ -2550,6 +2590,32 @@ static void test_server_slot_eviction_fixes(testing & t) {
         cache.age = 100.0;
         t.assert_true("short first-touch skipped", !cache_add(cache, 50, 500, 200, 0));
         t.assert_true("80K chat still resident", cache_has(cache, 1));
+    });
+
+    // 4c. Rejected probationary admission must not erase an existing obsolete prefix.
+    t.test("rejected_probationary_admission_preserves_prefix", [](testing & t) {
+        server_prompt_cache cache(/*limit_size_mib=*/ 2, /*limit_tokens=*/ 524288);
+        t.assert_true("add large 80K chat", cache_add(cache, 1, 80000, 1800, 0));
+        t.assert_true("add small un-promoted prefix", cache_add(cache, 50, 500, 100, 0));
+        t.assert_true("prefix resident before", cache_has(cache, 50));
+
+        // Extending token 50 from 500 -> 600 tokens with size 300 KiB exceeds remaining 248 KiB after 80K chat.
+        t.assert_true("oversized extension rejected", !cache_add(cache, 50, 600, 300, 0));
+        t.assert_true("existing prefix preserved", cache_has(cache, 50));
+        t.assert_true("80K chat still resident", cache_has(cache, 1));
+    });
+
+    // 4d. server_prompt::promoted survives clone() and shift_tokens(), and is cleared by clear().
+    t.test("server_prompt_promoted_roundtrip_state", [](testing & t) {
+        server_prompt p;
+        p.tokens = server_tokens(llama_tokens(100, 7), false);
+        p.promoted = true;
+        auto cloned = p.clone();
+        t.assert_true("clone preserves promoted", cloned.promoted);
+        cloned.shift_tokens(llama_tokens(50, 8));
+        t.assert_true("shift_tokens preserves promoted", cloned.promoted);
+        cloned.clear();
+        t.assert_true("clear resets promoted", !cloned.promoted);
     });
 }
 
